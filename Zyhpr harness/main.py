@@ -13,6 +13,7 @@ from llm import LLMError
 
 COMMANDS = [("/help", "show this help"), ("/clear", "forget the conversation"), ("/exit", "quit"),
             ("/compact [focus]", "summarise the conversation to free context, optionally keeping a focus"),
+            ("/skills [add|remove <folder>]", "list skills, or load skills from another folder"),
             ("/provider [add|use|remove <name>]", "list, add or switch model providers (nvidia, groq, gemini, …)"),
             ("/mode [code|auto|plan]", "ask before changes · approve all · plan only (shift+tab cycles)"),
             ("/effort [off|low|medium|high]", "model reasoning effort"),
@@ -78,6 +79,8 @@ class Session:
                 return self.compact(args)
             if name == "provider":
                 return self.provider(args)
+            if name == "skills":
+                return self.skills_cmd(args)
             if name == "mode":
                 return self.set_mode(args)
             if name == "effort":
@@ -140,6 +143,41 @@ class Session:
                 ui.info("(could not save session: %s)" % e)
         ui.info("Compacted %d messages: ~%s → ~%s tokens (context %d%%)"
                 % (count, _k(before), _k(agent.estimate_tokens(self.messages)), self.context_pct()))
+        return None
+
+    # /skills, /skills add|remove <folder>
+    def skills_cmd(self, args):
+        sub, _, path = args.partition(" ")
+        path = path.strip().strip('"').strip("'")
+        if not sub:
+            ui.skill_list(self.skills, skills_mod.EXTRA_DIRS)
+            return None
+        if sub not in ("add", "remove") or not path:
+            ui.info("Usage: /skills add|remove <folder>")
+            return None
+        folder = os.path.abspath(os.path.expanduser(path))
+        if sub == "add":
+            found = skills_mod.scan(folder)
+            if not found:
+                ui.info("No SKILL.md found in %s or its subfolders." % folder)
+                return None
+            if folder not in skills_mod.EXTRA_DIRS:
+                skills_mod.EXTRA_DIRS.append(folder)
+        elif folder in skills_mod.EXTRA_DIRS:
+            skills_mod.EXTRA_DIRS.remove(folder)
+        else:
+            ui.info("%s isn't an added skills folder. See /skills." % folder)
+            return None
+        try:
+            skills_mod.save_dirs()
+        except OSError as e:
+            ui.info("(could not save skill folders: %s)" % e)
+        self.skills = skills_mod.find_skills()
+        self.messages[0] = agent.system_prompt(self.skills)  # the model sees the new skill list next turn
+        if sub == "add":
+            ui.info("Loaded %d skill(s) from %s: %s" % (len(found), folder, ", ".join("/" + n for n in found)))
+        else:
+            ui.info("Removed %s. %d skill(s) loaded." % (folder, len(self.skills)))
         return None
 
     # /provider, /provider add|use|remove <name>
@@ -287,6 +325,8 @@ def main(argv):
     saved = providers.load()
     if ui.FANCY and not shell_set and saved["providers"].get(saved.get("active")):
         providers.apply(saved["active"], saved["providers"][saved["active"]])
+    if ui.FANCY:  # saved extras only in a real terminal, so piped runs (the tests) see just the project's skills
+        skills_mod.EXTRA_DIRS[:] = skills_mod.load_dirs()
     prompt, yes = parse_argv(argv)
     tools.MODE = "auto" if yes else "code"
     if not os.environ.get("LLM_BASE_URL") or not os.environ.get("LLM_MODEL"):

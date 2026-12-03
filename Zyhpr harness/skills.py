@@ -1,31 +1,59 @@
-# Skills: skills/<folder>/SKILL.md with a `---` key: value header, loaded on demand.
+# Skills: <folder>/SKILL.md with a `---` key: value header, loaded on demand.
+import json
 import os
 
 SKILLS_DIR = "skills"
+EXTRA_DIRS = []  # absolute folders added with /skills add
+CONFIG = os.path.join(os.path.expanduser("~"), ".zyhpr", "skill_dirs.json")
 
 
-# Return {name: {"name", "description", "folder", "body"}} for every skills/*/SKILL.md.
+# Return {name: {"name", "description", "folder", "body"}}. The project's skills/ wins on a name clash.
 def find_skills():
     skills = {}
-    if not os.path.isdir(SKILLS_DIR):
-        return skills
-    for folder in sorted(os.listdir(SKILLS_DIR)):
-        path = os.path.join(SKILLS_DIR, folder, "SKILL.md")
-        if not os.path.isfile(path):
-            continue
+    for root in [SKILLS_DIR] + EXTRA_DIRS:
+        for name, skill in scan(root).items():
+            skills.setdefault(name, skill)
+    return skills
+
+
+# Skills in one folder: either the folder is a skill itself (has SKILL.md) or it holds skill folders.
+def scan(root):
+    if os.path.isfile(os.path.join(root, "SKILL.md")):
+        folders = [root]
+    elif os.path.isdir(root):
+        folders = [os.path.join(root, f) for f in sorted(os.listdir(root))]
+    else:
+        return {}
+    skills = {}
+    for folder in folders:
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(os.path.join(folder, "SKILL.md"), encoding="utf-8") as f:
                 header, body = _parse(f.read())
         except (OSError, UnicodeDecodeError):
             continue
-        name = header.get("name") or folder
+        name = header.get("name") or os.path.basename(folder)
         skills[name] = {
             "name": name,
             "description": header.get("description", ""),
-            "folder": SKILLS_DIR + "/" + folder,
+            "folder": folder.replace("\\", "/"),  # "skills/x" for project skills, absolute for added folders
             "body": body.strip(),
         }
     return skills
+
+
+def load_dirs():
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            dirs = json.load(f)
+        return [d for d in dirs if isinstance(d, str)] if isinstance(dirs, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_dirs():
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w", encoding="utf-8") as f:
+        json.dump(EXTRA_DIRS, f, indent=2)
 
 
 def _parse(text):

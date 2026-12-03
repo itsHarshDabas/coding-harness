@@ -405,6 +405,28 @@ def settings(rows):
         sys.stdout.flush()
 
 
+def skill_list(skills, extra_dirs):
+    if not skills:
+        info("No skills loaded. Put them in skills/<name>/SKILL.md or run /skills add <folder>")
+    elif FANCY:
+        table = Table(box=None, padding=(0, 2), header_style="dim")
+        for col in ("skill", "description", "folder"):
+            table.add_column(col)
+        for s in skills.values():
+            table.add_row(Text("/" + s["name"], style="bold " + ACCENT), Text(s["description"]),
+                          Text(s["folder"], style="dim"))
+        console.print(Panel(table, title=Text(" Skills ", style="bold"), title_align="left", border_style="dim",
+                            subtitle=Text(" /skills add|remove <folder> ", style="dim"), subtitle_align="left",
+                            expand=False))
+    else:
+        for s in skills.values():
+            print("/%s - %s (%s)" % (s["name"], s["description"], s["folder"]))
+    for d in extra_dirs:
+        info("added folder: %s" % d)
+    if not FANCY:
+        sys.stdout.flush()
+
+
 # saved: {name: {base_url, api_key, model}}. Keys are never shown, only whether one is set.
 def providers(saved, active, current_model):
     if not saved:
