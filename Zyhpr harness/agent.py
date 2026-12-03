@@ -38,7 +38,7 @@ def run_agent(messages, depth=0):
     with_subagent = depth == 0
     for _ in range(MAX_STEPS):
         compact(messages)
-        with ui.thinking("thinking…" if depth == 0 else "subagent thinking…"):
+        with ui.thinking("Thinking…" if depth == 0 else "Subagent thinking…"):
             data = call_llm(messages, tools.schemas(with_subagent))
         try:
             msg = data["choices"][0]["message"]
@@ -53,6 +53,7 @@ def run_agent(messages, depth=0):
         messages.append(entry)
         if not calls:
             return msg.get("content") or ""
+        ui.say(msg.get("content"))  # text the model wrote alongside its tool calls
 
         for call in calls:
             fn = call.get("function") or {}
@@ -65,7 +66,7 @@ def run_agent(messages, depth=0):
                 result = run_subagent(str(args.get("task", "")), depth + 1)
             else:
                 result = tools.dispatch(name, args)
-            ui.tool_result(result, indent=depth)
+            ui.tool_result(name, args, result, indent=depth)
             messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": result})
     return "Stopped: reached the limit of %d steps without a final answer." % MAX_STEPS
 
@@ -73,7 +74,6 @@ def run_agent(messages, depth=0):
 def run_subagent(task, depth):
     if not task.strip():
         return "Error: run_subagent needs a non-empty task."
-    ui.subagent(task, depth)
     fresh = [system_prompt(skills_mod.find_skills()), {"role": "user", "content": task}]
     return tools.cut(run_agent(fresh, depth=depth))
 

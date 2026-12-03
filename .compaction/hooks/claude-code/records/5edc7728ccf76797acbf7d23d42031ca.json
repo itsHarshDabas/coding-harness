@@ -1,0 +1,17 @@
+{
+  "schema": "compaction.claude-code-hook-record.v1",
+  "tool": "claude-code",
+  "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+  "dedupKey": "5edc7728ccf76797acbf7d23d42031ca",
+  "inputTokens": 108,
+  "outputTokens": 53951,
+  "cacheReadInputTokens": 7517072,
+  "cacheCreationInputTokens": 163378,
+  "totalTokens": 7734509,
+  "providerReported": true,
+  "tokenSource": "provider-reported",
+  "provider": "anthropic",
+  "model": "claude-opus-5-5",
+  "messageCount": 180,
+  "recordedAt": "2026-12-03T06:51:22.021Z"
+}
