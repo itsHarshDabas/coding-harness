@@ -28,6 +28,8 @@ except ImportError:
 
 try:  # fixed bottom chat bar + input history; without it the prompt falls back to rich's console.input
     from prompt_toolkit import PromptSession
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.history import InMemoryHistory
     from prompt_toolkit.key_binding import KeyBindings
     from prompt_toolkit.patch_stdout import patch_stdout
     from prompt_toolkit.styles import Style
@@ -50,6 +52,7 @@ cancel = threading.Event()   # set by esc / ctrl+c: the running turn stops at it
 _prompt = None
 _busy = None                 # (label, start time) while the model works, shown above the chat bar
 _question = None             # set while a permission answer is awaited from the chat bar
+_secret = False              # the awaited answer is a secret (API key): hide it and keep it out of history
 _answers = queue.Queue()
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -95,11 +98,35 @@ def _main_prompt():
         def _(event):
             interrupt()
 
-        _prompt = PromptSession(key_bindings=keys, refresh_interval=0.1, style=Style.from_dict({
+        class History(InMemoryHistory):
+            def append_string(self, string):
+                if not _secret:
+                    super().append_string(string)
+
+        _prompt = PromptSession(key_bindings=keys, refresh_interval=0.1, history=History(), style=Style.from_dict({
             "prompt": "bold " + ACCENT, "busy": ACCENT, "hint": "#6b7280", "question": "bold #fbbf24",
             "bottom-toolbar": "noreverse bg:#0b2b28 " + ACCENT,
         }))
-    return _prompt.prompt(_message, bottom_toolbar=_toolbar)
+    return _prompt.prompt(_message, bottom_toolbar=_toolbar, is_password=Condition(lambda: _secret))
+
+
+# A free-text question (e.g. while adding a provider). secret=True hides what is typed. "" if cancelled / EOF.
+def ask(question, secret=False):
+    global _secret
+    if LIVE:
+        _secret = secret
+        try:
+            return _ask(question).strip()
+        finally:
+            _secret = False
+    if FANCY:
+        try:
+            return console.input(Text(question + ": ", style="bold " + ACCENT), password=secret).strip()
+        except EOFError:
+            return ""
+    sys.stderr.write(question + ": ")
+    sys.stderr.flush()
+    return (read_line() or "").strip()
 
 
 def _message():
@@ -375,6 +402,28 @@ def settings(rows):
     else:
         for key, value, desc in rows:
             print("%s = %s  (%s)" % (key, value, desc))
+        sys.stdout.flush()
+
+
+# saved: {name: {base_url, api_key, model}}. Keys are never shown, only whether one is set.
+def providers(saved, active, current_model):
+    if not saved:
+        info("No saved providers. Add one: /provider add nvidia (or groq, gemini, openrouter, ollama, any name)")
+        return
+    rows = [(("● " if name == active else "  ") + name, p.get("model", ""), p.get("base_url", ""),
+             "key set" if p.get("api_key") else "no key") for name, p in saved.items()]
+    if FANCY:
+        table = Table(box=None, padding=(0, 2), header_style="dim")
+        for col in ("provider", "model", "base URL", "key"):
+            table.add_column(col)
+        for name, model, url, key in rows:
+            table.add_row(Text(name, style="bold " + ACCENT), Text(model), Text(url, style="dim"), Text(key, style="dim"))
+        console.print(Panel(table, title=Text(" Providers ", style="bold"), title_align="left", border_style="dim",
+                            subtitle=Text(" /provider add|use|remove <name> · now: %s " % current_model, style="dim"),
+                            subtitle_align="left", expand=False))
+    else:
+        for row in rows:
+            print("  ".join(row))
         sys.stdout.flush()
 
 

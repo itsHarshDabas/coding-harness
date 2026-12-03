@@ -60,6 +60,11 @@
       "dedupKey": "5e9e3672ea7af2b6e6907b8f3b7ca899",
       "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
       "recordedAt": "2026-12-03T08:31:56.148Z"
+    },
+    {
+      "dedupKey": "8afb02c57283f67187a042c4cb4132f6",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T09:23:39.081Z"
     }
   ]
 }

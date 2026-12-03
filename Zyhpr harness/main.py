@@ -4,6 +4,7 @@ import sys
 import threading
 
 import agent
+import providers
 import sessions
 import skills as skills_mod
 import tools
@@ -12,6 +13,7 @@ from llm import LLMError
 
 COMMANDS = [("/help", "show this help"), ("/clear", "forget the conversation"), ("/exit", "quit"),
             ("/compact [focus]", "summarise the conversation to free context, optionally keeping a focus"),
+            ("/provider [add|use|remove <name>]", "list, add or switch model providers (nvidia, groq, gemini, …)"),
             ("/mode [code|auto|plan]", "ask before changes · approve all · plan only (shift+tab cycles)"),
             ("/effort [off|low|medium|high]", "model reasoning effort"),
             ("/settings [key value]", "show or change settings for this session"),
@@ -74,6 +76,8 @@ class Session:
                 return None
             if name == "compact":
                 return self.compact(args)
+            if name == "provider":
+                return self.provider(args)
             if name == "mode":
                 return self.set_mode(args)
             if name == "effort":
@@ -138,13 +142,67 @@ class Session:
                 % (count, _k(before), _k(agent.estimate_tokens(self.messages)), self.context_pct()))
         return None
 
+    # /provider, /provider add|use|remove <name>
+    def provider(self, args):
+        sub, _, name = args.partition(" ")
+        name = name.strip().lower()
+        data = providers.load()
+        saved = data["providers"]
+        if not sub:
+            ui.providers(saved, os.environ.get("ZYHPR_PROVIDER"), os.environ.get("LLM_MODEL", ""))
+            return None
+        if sub not in ("add", "use", "remove") or not providers.NAME.match(name):
+            ui.info("Usage: /provider add|use|remove <name>  (presets: %s)" % ", ".join(providers.PRESETS))
+            return None
+        if sub in ("use", "remove") and name not in saved:
+            ui.info("No provider %r. Saved: %s" % (name, ", ".join(saved) or "none"))
+            return None
+        if sub == "add":
+            entry = self.ask_provider(name, saved.get(name, {}))
+            if not entry:
+                return None
+            saved[name] = entry
+        if sub == "remove":
+            del saved[name]
+            if data.get("active") == name:
+                data["active"] = None
+        else:
+            data["active"] = name
+            providers.apply(name, saved[name])
+        try:
+            providers.save(data)
+        except OSError as e:
+            ui.error("Could not save providers: %s" % e)
+            return "error"
+        if sub == "remove":
+            ui.info("Removed %s (the current session keeps its model until you switch)." % name)
+        else:
+            ui.info("Using %s · %s" % (name, saved[name]["model"]))
+        return None
+
+    # Asks for URL, key and model; Enter keeps the preset or saved value. Returns None if cancelled or invalid.
+    def ask_provider(self, name, old):
+        url0, model0 = providers.PRESETS.get(name, ("", ""))
+        url0, model0 = old.get("base_url", url0), old.get("model", model0)
+        url = ui.ask("Base URL" + (" [%s]" % url0 if url0 else "")) or url0
+        if ui.cancel.is_set() or not url.startswith(("http://", "https://")):
+            ui.info("Cancelled: the base URL must start with http:// or https://.")
+            return None
+        key = ui.ask("API key (hidden%s)" % (", Enter keeps the saved one" if old.get("api_key") else ""), secret=True)
+        model = ui.ask("Model" + (" [%s]" % model0 if model0 else "")) or model0
+        if ui.cancel.is_set() or not model:
+            ui.info("Cancelled: a model name is needed.")
+            return None
+        return {"base_url": url.rstrip("/"), "api_key": key or old.get("api_key", ""), "model": model}
+
     def context_pct(self):
         return 100 * agent.estimate_tokens(self.messages) // agent.context_limit()
 
     # Bottom bar text.
     def status(self):
         used, limit = agent.estimate_tokens(self.messages), agent.context_limit()
-        return "%s │ %s mode │ effort %s │ context %d%% (%s/%s) │ session %s │ shift+tab: mode · /help" % (
+        return "%s%s │ %s mode │ effort %s │ context %d%% (%s/%s) │ session %s │ shift+tab: mode · /help" % (
+            os.environ.get("ZYHPR_PROVIDER", "") and os.environ["ZYHPR_PROVIDER"] + " · ",
             os.environ.get("LLM_MODEL", "?"), tools.MODE, os.environ.get("LLM_REASONING_EFFORT") or "off",
             self.context_pct(), _k(used), _k(limit), self.sid)
 
@@ -223,8 +281,12 @@ def _k(n):
 def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     # Never load the worked-on project's .env: an untrusted repo could redirect LLM_BASE_URL and steal the key.
+    shell_set = "LLM_BASE_URL" in os.environ  # a provider set in the shell (or by the tests) always wins
     load_dotenv(os.path.join(here, ".env"))          # Zyhpr harness/.env (your key lives here)
     load_dotenv(os.path.join(here, "..", ".env"))    # repo root, as in docs/setup.md
+    saved = providers.load()
+    if ui.FANCY and not shell_set and saved["providers"].get(saved.get("active")):
+        providers.apply(saved["active"], saved["providers"][saved["active"]])
     prompt, yes = parse_argv(argv)
     tools.MODE = "auto" if yes else "code"
     if not os.environ.get("LLM_BASE_URL") or not os.environ.get("LLM_MODEL"):
