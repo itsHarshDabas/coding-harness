@@ -1,0 +1,15 @@
+{
+  "schema": "compaction.claude-code-hook-ledger.v1",
+  "entries": [
+    {
+      "dedupKey": "7fa0cb28648a387f53f25161c236f580",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:05:15.495Z"
+    },
+    {
+      "dedupKey": "a7061b8728fe4764e8226b9068db4aef",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:14:19.801Z"
+    }
+  ]
+}

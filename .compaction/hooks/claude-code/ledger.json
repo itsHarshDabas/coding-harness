@@ -1,0 +1,40 @@
+{
+  "schema": "compaction.claude-code-hook-ledger.v1",
+  "entries": [
+    {
+      "dedupKey": "f47032e140318db0b8a04f59b59404f7",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T05:56:54.678Z"
+    },
+    {
+      "dedupKey": "3d70cd557912764d937a7477b9b95b09",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:06:47.371Z"
+    },
+    {
+      "dedupKey": "b2242c74c2deab4fa50feb66b41ec0a4",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:09:40.611Z"
+    },
+    {
+      "dedupKey": "72c55cce26a34477928c963b7bc92946",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:11:02.177Z"
+    },
+    {
+      "dedupKey": "fd68598b56302422d6e4b91154496a0f",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:12:21.764Z"
+    },
+    {
+      "dedupKey": "4a03ba6f633b74115535be6e7b5bc1ee",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:17:02.002Z"
+    },
+    {
+      "dedupKey": "83c3fd460af9aa461a2d638980578f7c",
+      "sessionId": "c1c8c6e7-fc6f-4f23-a00a-6a2a2849e31d",
+      "recordedAt": "2026-12-03T06:18:30.671Z"
+    }
+  ]
+}

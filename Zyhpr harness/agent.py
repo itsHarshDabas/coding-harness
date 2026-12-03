@@ -1,0 +1,119 @@
+# The agent loop, the system prompt, subagents and compaction.
+import json
+import os
+import platform
+
+import skills as skills_mod
+import tools
+import ui
+from llm import LLMError, call_llm
+
+SUMMARY_PREFIX = "Summary of the earlier conversation:\n"
+
+MAX_STEPS = 20
+
+
+def system_prompt(skills):
+    parts = [
+        "You are Zyhpr, a coding assistant working in the user's project folder: %s (OS: %s)." % (os.getcwd(), platform.system()),
+        "Use tools to inspect and change the project instead of guessing. Read files before editing them; "
+        "write_file replaces the whole file. Run tests or the program with run_command to check your work. "
+        "write_file and run_command need the user's permission; if one is denied, do not retry it - "
+        "explain and ask what to do. When the task is done, reply with a short plain-text summary.",
+    ]
+    if skills:
+        parts.append("Skills (load one with use_skill when it fits the task):\n" +
+                     "\n".join("- %s: %s" % (s["name"], s["description"]) for s in skills.values()))
+    if os.path.isfile("AGENTS.md"):
+        try:
+            with open("AGENTS.md", encoding="utf-8", errors="replace") as f:
+                parts.append("Project instructions from AGENTS.md:\n" + f.read())
+        except OSError:
+            pass
+    return {"role": "system", "content": "\n\n".join(parts)}
+
+
+# Call the model, run requested tools, repeat until it answers in text. Mutates messages.
+def run_agent(messages, depth=0):
+    with_subagent = depth == 0
+    for _ in range(MAX_STEPS):
+        compact(messages)
+        with ui.thinking("thinking…" if depth == 0 else "subagent thinking…"):
+            data = call_llm(messages, tools.schemas(with_subagent))
+        try:
+            msg = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            raise LLMError("Error: unexpected response from the API: %s" % json.dumps(data)[:300])
+        ui.usage(data.get("usage"))
+
+        calls = msg.get("tool_calls")
+        entry = {"role": "assistant", "content": msg.get("content")}
+        if calls:
+            entry["tool_calls"] = calls
+        messages.append(entry)
+        if not calls:
+            return msg.get("content") or ""
+
+        for call in calls:
+            fn = call.get("function") or {}
+            name = fn.get("name", "")
+            args, err = tools.parse_args(fn.get("arguments"))
+            ui.tool_call(name, args, indent=depth)
+            if err:
+                result = err
+            elif name == "run_subagent" and with_subagent:
+                result = run_subagent(str(args.get("task", "")), depth + 1)
+            else:
+                result = tools.dispatch(name, args)
+            ui.tool_result(result, indent=depth)
+            messages.append({"role": "tool", "tool_call_id": call.get("id"), "content": result})
+    return "Stopped: reached the limit of %d steps without a final answer." % MAX_STEPS
+
+
+def run_subagent(task, depth):
+    if not task.strip():
+        return "Error: run_subagent needs a non-empty task."
+    ui.subagent(task, depth)
+    fresh = [system_prompt(skills_mod.find_skills()), {"role": "user", "content": task}]
+    return tools.cut(run_agent(fresh, depth=depth))
+
+
+# -- compaction -------------------------------------------------------------
+
+def estimate_tokens(messages):
+    return len(json.dumps(messages, ensure_ascii=False)) // 4  # shortcut: ~4 chars/token, fine for a budget check
+
+
+# If the history is over LLM_CONTEXT_LIMIT, summarise everything before the newest user message.
+def compact(messages):
+    try:
+        limit = int(os.environ.get("LLM_CONTEXT_LIMIT") or 100000)
+    except ValueError:
+        limit = 100000
+    if estimate_tokens(messages) <= limit:
+        return
+    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if not users or users[-1] <= 1:
+        return  # nothing older than the newest user message to compact
+    last_user = users[-1]
+    old = messages[1:last_user]
+    if len(old) <= 2 and str(old[0].get("content", "")).startswith(SUMMARY_PREFIX):
+        return  # only the previous summary is left; re-summarising it every step would just burn calls
+    transcript = "\n".join("%s: %s" % (m.get("role"), m.get("content") or json.dumps(m.get("tool_calls")))
+                           for m in old)
+    request = [
+        {"role": "system", "content": "Summarise this conversation between a user and a coding assistant. "
+                                      "Keep facts, decisions, file names and open tasks. Be brief."},
+        {"role": "user", "content": transcript[-40000:]},
+    ]
+    with ui.thinking("compacting history…"):
+        data = call_llm(request)
+    try:
+        summary = data["choices"][0]["message"].get("content") or ""
+    except (KeyError, IndexError, TypeError, AttributeError):
+        summary = ""
+    messages[1:last_user] = [
+        {"role": "user", "content": SUMMARY_PREFIX + summary},
+        {"role": "assistant", "content": "Understood, I have the context."},
+    ]
+    ui.info("(history compacted: %d messages summarised)" % len(old))

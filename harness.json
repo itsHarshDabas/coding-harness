@@ -1,0 +1,3 @@
+{
+  "command": ["python", "Zyhpr harness/main.py"]
+}
