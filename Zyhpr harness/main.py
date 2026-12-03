@@ -11,6 +11,7 @@ import ui
 from llm import LLMError
 
 COMMANDS = [("/help", "show this help"), ("/clear", "forget the conversation"), ("/exit", "quit"),
+            ("/compact [focus]", "summarise the conversation to free context, optionally keeping a focus"),
             ("/mode [code|auto|plan]", "ask before changes · approve all · plan only (shift+tab cycles)"),
             ("/effort [off|low|medium|high]", "model reasoning effort"),
             ("/settings [key value]", "show or change settings for this session"),
@@ -71,6 +72,8 @@ class Session:
             if name == "help":
                 ui.help(COMMANDS, self.skills)
                 return None
+            if name == "compact":
+                return self.compact(args)
             if name == "mode":
                 return self.set_mode(args)
             if name == "effort":
@@ -108,6 +111,32 @@ class Session:
             ui.info("(interrupted)")
         del self.messages[checkpoint:]  # drop the half-finished turn so the history stays valid
         return "error"
+
+    # /compact [focus]: summarise the whole conversation now to free up context.
+    def compact(self, focus):
+        if len(self.messages) <= 3:
+            ui.info("Nothing to compact yet.")
+            return None
+        before, count = agent.estimate_tokens(self.messages), len(self.messages) - 1
+        try:
+            done = agent.summarise(self.messages, len(self.messages), focus)
+        except LLMError as e:
+            ui.error(str(e))
+            return "error"
+        except KeyboardInterrupt:
+            ui.info("(interrupted, history unchanged)")
+            return "error"
+        if not done:
+            ui.info("The model returned an empty summary; history unchanged.")
+            return "error"
+        if self.save:
+            try:
+                sessions.save(self.sid, self.messages)
+            except OSError as e:
+                ui.info("(could not save session: %s)" % e)
+        ui.info("Compacted %d messages: ~%s → ~%s tokens (context %d%%)"
+                % (count, _k(before), _k(agent.estimate_tokens(self.messages)), self.context_pct()))
+        return None
 
     def context_pct(self):
         return 100 * agent.estimate_tokens(self.messages) // agent.context_limit()

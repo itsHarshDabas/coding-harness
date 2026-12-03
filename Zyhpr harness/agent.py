@@ -114,21 +114,30 @@ def compact(messages):
     old = messages[1:last_user]
     if len(old) <= 2 and str(old[0].get("content", "")).startswith(SUMMARY_PREFIX):
         return  # only the previous summary is left; re-summarising it every step would just burn calls
+    if summarise(messages, last_user):
+        ui.info("(history compacted: %d messages summarised)" % len(old))
+
+
+# Replace messages[1:end] with a summary pair. Returns False (history untouched) if the model gave no summary.
+def summarise(messages, end, focus=""):
+    old = messages[1:end]
     transcript = "\n".join("%s: %s" % (m.get("role"), m.get("content") or json.dumps(m.get("tool_calls")))
                            for m in old)
-    request = [
-        {"role": "system", "content": "Summarise this conversation between a user and a coding assistant. "
-                                      "Keep facts, decisions, file names and open tasks. Be brief."},
-        {"role": "user", "content": transcript[-40000:]},
-    ]
-    with ui.thinking("compacting history…"):
+    instructions = ("Summarise this conversation between a user and a coding assistant. "
+                    "Keep facts, decisions, file names and open tasks. Be brief.")
+    if focus:
+        instructions += " Pay special attention to: " + focus
+    request = [{"role": "system", "content": instructions}, {"role": "user", "content": transcript[-40000:]}]
+    with ui.thinking("Compacting history…"):
         data = call_llm(request)
     try:
-        summary = data["choices"][0]["message"].get("content") or ""
+        summary = (data["choices"][0]["message"].get("content") or "").strip()
     except (KeyError, IndexError, TypeError, AttributeError):
         summary = ""
-    messages[1:last_user] = [
+    if not summary:
+        return False
+    messages[1:end] = [
         {"role": "user", "content": SUMMARY_PREFIX + summary},
         {"role": "assistant", "content": "Understood, I have the context."},
     ]
-    ui.info("(history compacted: %d messages summarised)" % len(old))
+    return True
