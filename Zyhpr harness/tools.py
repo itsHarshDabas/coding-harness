@@ -3,12 +3,14 @@ import json
 import os
 import signal
 import subprocess
+import time
 
 import skills as skills_mod
 import ui
 
 MAX_RESULT = 10000
-AUTO_YES = False  # set by --yes
+MODES = ("code", "auto", "plan")
+MODE = "code"  # code: ask before write/run · auto: approve all (--yes) · plan: write_file blocked
 
 
 def _schema(tool_name, description, /, **params):  # positional-only: use_skill has a "name" param
@@ -78,15 +80,22 @@ def run_command(command):
     # stdin=DEVNULL: the command must never eat the user's chat/permission lines
     proc = subprocess.Popen(command, shell=True, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
+    deadline = time.monotonic() + timeout
     try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        return "Error: command timed out after %g seconds and was stopped." % timeout
+        while True:  # short waits so esc in the chat bar can stop the command too
+            try:
+                out, err = proc.communicate(timeout=min(0.2, max(0.01, deadline - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                if ui.cancel.is_set() or time.monotonic() >= deadline:
+                    _kill_tree(proc)
+                    try:
+                        proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if ui.cancel.is_set():
+                        raise KeyboardInterrupt
+                    return "Error: command timed out after %g seconds and was stopped." % timeout
     except KeyboardInterrupt:
         _kill_tree(proc)  # its own process group doesn't get Ctrl+C, so stop it before giving up the turn
         raise
@@ -135,7 +144,9 @@ def dispatch(name, args):
     missing = [p for p in params if p not in args]
     if missing:
         return "Error: missing argument(s) for %s: %s" % (name, ", ".join(missing))
-    if name in NEEDS_PERMISSION and not AUTO_YES and not ui.confirm(name, args):
+    if MODE == "plan" and name == "write_file":
+        return "Error: plan mode is on, so files can't be changed. Present your plan to the user instead."
+    if name in NEEDS_PERMISSION and MODE != "auto" and not ui.confirm(name, args):
         return "Permission denied: the user denied this %s call. Do not retry it; ask the user what to do instead." % name
     try:
         return cut(IMPLS[name](**{p: str(args[p]) for p in params}))

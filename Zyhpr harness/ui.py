@@ -3,7 +3,9 @@ import contextlib
 import difflib
 import json
 import os
+import queue
 import sys
+import threading
 import time
 
 for _stream in (sys.stdout, sys.stderr):
@@ -24,8 +26,32 @@ try:
 except ImportError:
     HAVE_RICH = False
 
+try:  # fixed bottom chat bar + input history; without it the prompt falls back to rich's console.input
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.patch_stdout import patch_stdout
+    from prompt_toolkit.styles import Style
+except ImportError:
+    PromptSession = None
+
 FANCY = HAVE_RICH and sys.stdin.isatty() and sys.stdout.isatty()
-console = Console(highlight=False) if FANCY else None
+LIVE = FANCY and PromptSession is not None  # chat bar stays at the bottom; turns run in a worker thread
+if LIVE:
+    try:  # e.g. Git Bash/mintty on Windows has no console buffer: fall back to the plain rich prompt
+        from prompt_toolkit.output import create_output
+        create_output()
+    except Exception:
+        LIVE = False
+# force_terminal: output passes through prompt_toolkit's stdout proxy, which rich can't detect as a TTY
+console = Console(highlight=False, force_terminal=True) if FANCY else None
+status = lambda: ""          # set by main: text of the bottom bar
+on_shift_tab = lambda: None  # set by main: cycle the mode
+cancel = threading.Event()   # set by esc / ctrl+c: the running turn stops at its next check
+_prompt = None
+_busy = None                 # (label, start time) while the model works, shown above the chat bar
+_question = None             # set while a permission answer is awaited from the chat bar
+_answers = queue.Queue()
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 ACCENT = "#2dd4bf"  # teal
 # tool name -> (display name, argument shown in the call line)
@@ -42,6 +68,8 @@ def read_line(prompt=None):
     if FANCY:
         try:
             if prompt is None:
+                if LIVE:
+                    return _main_prompt()
                 console.print(Rule(style="dim"))
                 prompt = "> "
             return console.input(Text(prompt, style="bold " + ACCENT))
@@ -49,6 +77,68 @@ def read_line(prompt=None):
             return None
     line = sys.stdin.readline()
     return line.rstrip("\r\n") if line else None
+
+
+# The chat bar: spinner / question line, then "> " input, then the status bar. It never leaves the bottom;
+# output from the worker thread prints above it (see live()). shift+tab cycles the mode, esc interrupts.
+def _main_prompt():
+    global _prompt
+    if _prompt is None:
+        keys = KeyBindings()
+
+        @keys.add("s-tab")
+        def _(event):
+            on_shift_tab()
+            event.app.invalidate()
+
+        @keys.add("escape", eager=True)
+        def _(event):
+            interrupt()
+
+        _prompt = PromptSession(key_bindings=keys, refresh_interval=0.1, style=Style.from_dict({
+            "prompt": "bold " + ACCENT, "busy": ACCENT, "hint": "#6b7280", "question": "bold #fbbf24",
+            "bottom-toolbar": "noreverse bg:#0b2b28 " + ACCENT,
+        }))
+    return _prompt.prompt(_message, bottom_toolbar=_toolbar)
+
+
+def _message():
+    if _question:
+        return [("class:question", "? " + _question + "\n"), ("class:prompt", "> ")]
+    if _busy:
+        label, start = _busy
+        frame = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
+        hint = "cancelling…" if cancel.is_set() else "esc to interrupt · messages you send now are queued"
+        return [("class:busy", "%s %s " % (frame, label)),
+                ("class:hint", "(%ds · %s)\n" % (time.monotonic() - start, hint)), ("class:prompt", "> ")]
+    return [("class:prompt", "> ")]
+
+
+def _toolbar():
+    try:
+        return " " + status()
+    except Exception:  # status reads history the worker is appending to; never let the bar crash the prompt
+        return ""
+
+
+# Run the chat-bar loop body with all output redirected above the bar.
+def live():
+    return patch_stdout(raw=True)
+
+
+# Stop the running turn: the agent loop, a running command and a pending permission question all check this.
+def interrupt():
+    cancel.set()
+    if _question:
+        _answers.put(None)
+
+
+def question_pending():
+    return _question is not None
+
+
+def give_answer(line):
+    _answers.put(line)
 
 
 # Ask before a risky tool runs. Only y/yes (any case) allows it; EOF or anything else denies.
@@ -71,7 +161,7 @@ def confirm(name, args):
             ("  3. ", "dim"), "No, tell the model what to do differently")
         console.print(Panel(_stack(body, Text(""), head, options), title=Text(" %s " % title, style="bold"),
                             title_align="left", border_style=ACCENT, padding=(0, 1)))
-        answer = (read_line("  choice [1/2/3]: ") or "").strip().lower()
+        answer = (_ask("choice [1/2/3]") if LIVE else read_line("  choice [1/2/3]: ") or "").strip().lower()
         if answer == "2":
             ALWAYS_ALLOW.add(name)
             return True
@@ -87,6 +177,18 @@ def confirm(name, args):
     sys.stderr.flush()
     answer = read_line()
     return (answer or "").strip().lower() in ("y", "yes")
+
+
+# Called from the worker thread: show the question in the chat bar and wait for the next line typed there.
+def _ask(question):
+    global _question
+    while not _answers.empty():  # drop stale answers
+        _answers.get_nowait()
+    _question = question
+    try:
+        return "" if cancel.is_set() else (_answers.get() or "")
+    finally:
+        _question = None
 
 
 # New file: highlighted content. Existing file: a red/green unified diff.
@@ -113,7 +215,7 @@ def banner(model, cwd, skill_count):
     if FANCY:
         body = Text.assemble(
             ("◆ ", ACCENT), ("Welcome to Zyhpr", "bold"), "\n\n",
-            ("  /help for help · /clear to reset · ctrl+c to interrupt\n\n", "dim"),
+            ("  /help for help · /clear to reset · esc to interrupt · shift+tab: mode\n\n", "dim"),
             ("  cwd:    ", "dim"), _visible(cwd), "\n",
             ("  model:  ", "dim"), _visible(model), "\n",
             ("  skills: ", "dim"), str(skill_count))
@@ -132,7 +234,14 @@ class _Elapsed:
 
 @contextlib.contextmanager
 def thinking(label="Thinking…"):
-    if FANCY:
+    global _busy
+    if LIVE:  # spinner lives in the chat bar, not in a rich Live region
+        prev, _busy = _busy, (label, time.monotonic())
+        try:
+            yield
+        finally:
+            _busy = prev
+    elif FANCY:
         with console.status(_Elapsed(label), spinner="dots", spinner_style=ACCENT):
             yield
     else:
@@ -251,6 +360,42 @@ def help(commands, skills):
             print("Skills:")
             for s in skills.values():
                 print("/%s - %s" % (s["name"], s["description"]))
+        sys.stdout.flush()
+
+
+# rows: [(key, value, description)]
+def settings(rows):
+    if FANCY:
+        table = Table(show_header=False, box=None, padding=(0, 2))
+        for key, value, desc in rows:
+            table.add_row(Text(key, style="bold " + ACCENT), Text(str(value), style="bold"), Text(desc, style="dim"))
+        console.print(Panel(table, title=Text(" Settings ", style="bold"), title_align="left", border_style="dim",
+                            subtitle=Text(" /settings <key> <value> · this session only ", style="dim"),
+                            subtitle_align="left", expand=False))
+    else:
+        for key, value, desc in rows:
+            print("%s = %s  (%s)" % (key, value, desc))
+        sys.stdout.flush()
+
+
+# rows: [{"id", "updated", "turns", "title"}] newest first
+def sessions(rows, current):
+    if not rows:
+        info("No saved sessions for this folder yet.")
+        return
+    if FANCY:
+        table = Table(box=None, padding=(0, 2), header_style="dim")
+        for col in ("id", "updated", "turns", "first message"):
+            table.add_column(col)
+        for r in rows[:20]:
+            mark = " ●" if r["id"] == current else ""
+            table.add_row(Text(r["id"] + mark, style="bold " + ACCENT),
+                          time.strftime("%b %d %H:%M", time.localtime(r["updated"])), str(r["turns"]), Text(r["title"]))
+        console.print(Panel(table, title=Text(" Sessions ", style="bold"), title_align="left", border_style="dim",
+                            subtitle=Text(" /resume <id> ", style="dim"), subtitle_align="left", expand=False))
+    else:
+        for r in rows[:20]:
+            print("%s  %d turns  %s" % (r["id"], r["turns"], r["title"]))
         sys.stdout.flush()
 
 

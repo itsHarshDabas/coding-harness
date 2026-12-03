@@ -1,14 +1,27 @@
 # Zyhpr harness - a terminal coding agent.
 import os
 import sys
+import threading
 
 import agent
+import sessions
 import skills as skills_mod
 import tools
 import ui
 from llm import LLMError
 
-COMMANDS = [("/help", "show this help"), ("/clear", "forget the conversation"), ("/exit", "quit")]
+COMMANDS = [("/help", "show this help"), ("/clear", "forget the conversation"), ("/exit", "quit"),
+            ("/mode [code|auto|plan]", "ask before changes · approve all · plan only (shift+tab cycles)"),
+            ("/effort [off|low|medium|high]", "model reasoning effort"),
+            ("/settings [key value]", "show or change settings for this session"),
+            ("/sessions", "list saved chats for this folder"), ("/resume [id]", "continue a saved chat (default: latest)")]
+EFFORTS = ("off", "low", "medium", "high")
+# /settings key -> (env var, default, description); the code reads these env vars on every use
+ENV_SETTINGS = {
+    "command_timeout": ("LLM_COMMAND_TIMEOUT", "30", "seconds a run_command may take"),
+    "request_timeout": ("LLM_REQUEST_TIMEOUT", "120", "seconds to wait for the model"),
+    "context_limit": ("LLM_CONTEXT_LIMIT", "100000", "tokens before old history is summarised"),
+}
 
 
 # KEY=VALUE lines into os.environ. Never overrides an already-set variable.
@@ -37,23 +50,38 @@ def parse_argv(argv):
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, save=False):
         self.skills = skills_mod.find_skills()
         self.messages = [agent.system_prompt(self.skills)]
+        self.sid = sessions.new_id()
+        self.save = save  # only interactive chats are saved
 
     # Process one user line. Returns "exit", "unknown", "error" or None.
     def handle(self, line):
         if line.startswith("/"):
             name, _, args = line[1:].partition(" ")
+            args = args.strip()
             if name == "exit":
                 return "exit"
             if name == "clear":
                 self.messages[:] = [self.messages[0]]
+                self.sid = sessions.new_id()
                 ui.info("Conversation cleared.")
                 return None
             if name == "help":
                 ui.help(COMMANDS, self.skills)
                 return None
+            if name == "mode":
+                return self.set_mode(args)
+            if name == "effort":
+                return self.set_effort(args)
+            if name == "settings":
+                return self.settings(args)
+            if name == "sessions":
+                ui.sessions(sessions.list_here(), self.sid)
+                return None
+            if name == "resume":
+                return self.resume(args)
             if name in self.skills:
                 return self.turn(skills_mod.render(self.skills[name], args.strip()))
             ui.info("Unknown command: /%s (type /help)" % name)
@@ -65,6 +93,14 @@ class Session:
         self.messages.append({"role": "user", "content": text})
         try:
             ui.answer(agent.run_agent(self.messages))
+            if self.save:
+                try:
+                    sessions.save(self.sid, self.messages)
+                except OSError as e:
+                    ui.info("(could not save session: %s)" % e)
+            if self.context_pct() >= 80:
+                ui.info("Context %d%% full - older messages get summarised at 100%%. /clear starts fresh."
+                        % self.context_pct())
             return None
         except LLMError as e:
             ui.error(str(e))
@@ -73,13 +109,95 @@ class Session:
         del self.messages[checkpoint:]  # drop the half-finished turn so the history stays valid
         return "error"
 
+    def context_pct(self):
+        return 100 * agent.estimate_tokens(self.messages) // agent.context_limit()
+
+    # Bottom bar text.
+    def status(self):
+        used, limit = agent.estimate_tokens(self.messages), agent.context_limit()
+        return "%s │ %s mode │ effort %s │ context %d%% (%s/%s) │ session %s │ shift+tab: mode · /help" % (
+            os.environ.get("LLM_MODEL", "?"), tools.MODE, os.environ.get("LLM_REASONING_EFFORT") or "off",
+            self.context_pct(), _k(used), _k(limit), self.sid)
+
+    def set_mode(self, mode, quiet=False):
+        if mode not in tools.MODES:
+            ui.info("Mode: %s. Use /mode code|auto|plan." % tools.MODE)
+            return None
+        tools.MODE = mode
+        ui.ALWAYS_ALLOW.clear()  # "don't ask again" answers shouldn't outlive a mode change
+        self.messages[0] = agent.system_prompt(self.skills)  # plan mode changes the instructions
+        if not quiet:
+            ui.info("Mode: %s" % mode)
+        return None
+
+    # From shift+tab: printing would garble the live prompt; the bottom bar shows the new mode.
+    def cycle_mode(self):
+        self.set_mode(tools.MODES[(tools.MODES.index(tools.MODE) + 1) % len(tools.MODES)], quiet=True)
+
+    def set_effort(self, level):
+        if level not in EFFORTS:
+            ui.info("Effort: %s. Use /effort %s." % (os.environ.get("LLM_REASONING_EFFORT") or "off", "|".join(EFFORTS)))
+        elif level == "off":
+            os.environ.pop("LLM_REASONING_EFFORT", None)
+            ui.info("Effort: off (model default)")
+        else:
+            os.environ["LLM_REASONING_EFFORT"] = level
+            ui.info("Effort: %s" % level)
+        return None
+
+    def settings(self, args):
+        key, _, value = args.partition(" ")
+        value = value.strip()
+        if not key:
+            rows = [("mode", tools.MODE, "code · auto · plan (shift+tab cycles)"),
+                    ("effort", os.environ.get("LLM_REASONING_EFFORT") or "off", " · ".join(EFFORTS))]
+            rows += [(k, os.environ.get(var) or default, desc) for k, (var, default, desc) in ENV_SETTINGS.items()]
+            ui.settings(rows)
+        elif key == "mode":
+            self.set_mode(value)
+        elif key == "effort":
+            self.set_effort(value)
+        elif key in ENV_SETTINGS and value:
+            try:
+                number = float(value)
+            except ValueError:
+                number = 0
+            if number <= 0:
+                ui.info("%s must be a positive number." % key)
+            else:
+                os.environ[ENV_SETTINGS[key][0]] = str(int(number)) if key == "context_limit" else value
+                ui.info("%s = %s (this session)" % (key, os.environ[ENV_SETTINGS[key][0]]))
+        else:
+            ui.info("Usage: /settings [mode|effort|%s] <value>" % "|".join(ENV_SETTINGS))
+        return None
+
+    def resume(self, sid):
+        if not sid:
+            others = [r for r in sessions.list_here() if r["id"] != self.sid]
+            sid = others[0]["id"] if others else ""
+        loaded = sessions.load(sid)
+        if loaded is None:
+            ui.info("No saved session %r for this folder. See /sessions." % sid if sid else "No saved sessions yet.")
+            return None
+        self.messages[1:] = loaded
+        self.sid = sid
+        ui.info("Resumed session %s (%d messages)" % (sid, len(loaded)))
+        last = next((m.get("content") for m in reversed(loaded) if m.get("role") == "assistant" and m.get("content")), None)
+        ui.say(last)
+        return None
+
+
+def _k(n):
+    return "%.1fk" % (n / 1000) if n >= 1000 else str(n)
+
 
 def main(argv):
     here = os.path.dirname(os.path.abspath(__file__))
     # Never load the worked-on project's .env: an untrusted repo could redirect LLM_BASE_URL and steal the key.
     load_dotenv(os.path.join(here, ".env"))          # Zyhpr harness/.env (your key lives here)
     load_dotenv(os.path.join(here, "..", ".env"))    # repo root, as in docs/setup.md
-    prompt, tools.AUTO_YES = parse_argv(argv)
+    prompt, yes = parse_argv(argv)
+    tools.MODE = "auto" if yes else "code"
     if not os.environ.get("LLM_BASE_URL") or not os.environ.get("LLM_MODEL"):
         ui.error("Error: please set LLM_BASE_URL and LLM_MODEL in \"%s\"." % os.path.join(here, ".env"))
         return 1
@@ -88,11 +206,14 @@ def main(argv):
                  % os.path.join(here, ".env"))
         return 1
 
-    session = Session()
+    session = Session(save=prompt is None and ui.FANCY)
     if prompt is not None:
         return 0 if session.handle(prompt) in (None, "exit") else 1
 
+    ui.status, ui.on_shift_tab = session.status, session.cycle_mode
     ui.banner(os.environ["LLM_MODEL"], os.getcwd(), len(session.skills))
+    if ui.LIVE:
+        return live_chat(session)
     while True:
         try:
             line = ui.read_line()
@@ -103,6 +224,53 @@ def main(argv):
         line = line.strip()
         if line and session.handle(line) == "exit":
             return 0
+
+
+# Chat bar fixed at the bottom: the prompt runs non-stop in this thread, turns run in a worker thread
+# and print above the bar. Lines typed while a turn runs answer its permission question or are queued.
+def live_chat(session):
+    lock, pending, state = threading.Lock(), [], {"busy": False}
+
+    def work(line):
+        while line is not None:
+            ui.cancel.clear()
+            try:
+                session.handle(line)
+            except Exception as e:  # never let a worker crash print a stack trace
+                ui.error("Error: %s: %s" % (type(e).__name__, e))
+            with lock:
+                line = pending.pop(0) if pending else None
+                state["busy"] = line is not None
+
+    with ui.live():
+        while True:
+            try:
+                line = ui.read_line()
+            except KeyboardInterrupt:  # ctrl+c: interrupt a running turn, or quit when idle
+                if state["busy"]:
+                    ui.interrupt()
+                    continue
+                break
+            if line is None:
+                break
+            line = line.strip()
+            if ui.question_pending():
+                ui.give_answer(line)
+                continue
+            if not line:
+                continue
+            if line == "/exit":
+                break
+            with lock:
+                if state["busy"]:
+                    pending.append(line)
+                    ui.info("queued: %s" % line[:60])
+                    continue
+                state["busy"] = True
+            threading.Thread(target=work, args=(line,), daemon=True).start()
+        if state["busy"]:
+            ui.interrupt()
+    return 0
 
 
 if __name__ == "__main__":

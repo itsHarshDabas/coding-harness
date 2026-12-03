@@ -22,18 +22,23 @@ def call_llm(messages, tools=None):
     body = {"model": model, "messages": messages}
     if tools:
         body["tools"] = tools
-    data = json.dumps(body).encode("utf-8")
+    if os.environ.get("LLM_REASONING_EFFORT"):  # /effort; only sent when chosen
+        body["reasoning_effort"] = os.environ["LLM_REASONING_EFFORT"]
     headers = {
         "Content-Type": "application/json",
         "Authorization": "Bearer " + os.environ.get("LLM_API_KEY", ""),
         "User-Agent": "zyhpr-harness/0.1",  # some providers block Python's default UA
     }
+    try:
+        timeout = float(os.environ.get("LLM_REQUEST_TIMEOUT") or 120)
+    except ValueError:
+        timeout = 120.0
 
     waited, delay = 0.0, 1.0
     while True:
-        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code == 429 and waited + delay <= MAX_RETRY_WAIT:
@@ -41,6 +46,8 @@ def call_llm(messages, tools=None):
                 waited += delay
                 delay *= 2
                 continue
+            if e.code == 400 and body.pop("reasoning_effort", None):
+                continue  # this provider doesn't take reasoning_effort: retry once without it
             raise LLMError("API error %d: %s" % (e.code, _error_message(e)))
         except urllib.error.URLError as e:
             raise LLMError("Error: could not reach %s (%s)" % (url, e.reason))
